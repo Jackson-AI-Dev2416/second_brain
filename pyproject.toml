@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "A personal RAG assistant — ask your own notes/docs/code and get cited answers. Runs on the home lab."
 requires-python = ">=3.11"
 dependencies = [
-    "openai>=1.40",
+    "openai>=1.55",
     "chromadb>=0.5",
     "langgraph>=1.2.2",
     "pypdf>=6.21.4",
