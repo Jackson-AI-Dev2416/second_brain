@@ -282,20 +282,26 @@ export async function proxyBrain(request: NextRequest, path: string[], method: "
   }
 
   const search = method === "GET" ? request.nextUrl.search : "";
-  const response = await fetch(`${baseUrl}/${endpoint}${search}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      // The origin rate-limits per visitor, but through this proxy it only
-      // sees Vercel egress addresses — without this header every visitor
-      // would share one bucket. The origin trusts it solely from callers
-      // authenticated with the service token.
-      "X-Visitor-IP": clientIp(request),
-      ...(bodyText ? { "Content-Type": "application/json" } : {}),
-    },
-    body: bodyText,
-    cache: "no-store",
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/${endpoint}${search}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        // The origin rate-limits per visitor, but through this proxy it only
+        // sees Vercel egress addresses — without this header every visitor
+        // would share one bucket. The origin trusts it solely from callers
+        // authenticated with the service token.
+        "X-Visitor-IP": clientIp(request),
+        ...(bodyText ? { "Content-Type": "application/json" } : {}),
+      },
+      body: bodyText,
+      cache: "no-store",
+      signal: AbortSignal.timeout(BACKEND_FETCH_TIMEOUT_MS),
+    });
+  } catch {
+    return unavailable();
+  }
 
   if (endpoint === "ask/stream") {
     return new Response(response.body, {
