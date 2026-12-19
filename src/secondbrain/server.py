@@ -341,7 +341,8 @@ def status(
     try:
         chunks: int | str = Store(collection=collection).count()
     except Exception as exc:
-        chunks = f"unavailable: {exc}"
+        # Hide exception text from non-owners.
+        chunks = f"unavailable: {exc}" if auth.is_owner else "unavailable"
     payload = {
         "corpus": corpus.value,
         "collection": collection,
