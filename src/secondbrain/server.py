@@ -323,11 +323,12 @@ def health() -> dict:
         except Exception as exc:
             _health_cache.update({"at": now, "result": False, "error": str(exc)})
     if not _health_cache["result"]:
-        raise HTTPException(status_code=503, detail=f"unavailable: {_health_cache['error']}")
+        # Do not leak internal exception text to anonymous callers.
+        raise HTTPException(status_code=503, detail="unavailable")
     try:
         chunks = Store(collection=collection).count()
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"unavailable: {exc}") from exc
+    except Exception:
+        raise HTTPException(status_code=503, detail="unavailable") from None
     return {"ok": True, "collection": collection, "chunks": chunks}
 
 
