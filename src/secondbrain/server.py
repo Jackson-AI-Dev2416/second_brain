@@ -84,15 +84,6 @@ class AuthContext:
 
 
 class _SessionStore:
-    """Anonymous session tokens, bounded in both count and lifetime.
-
-    This was a plain dict: anyone who could reach POST /session minted an entry
-    that stayed valid and resident for the life of the process. On a port exposed
-    through a tunnel that is a memory leak with an authentication bonus. Both
-    bounds are enforced lazily on access, so there is no background thread and no
-    change to how a request is authenticated.
-    """
-
     def __init__(self) -> None:
         self._entries: dict[str, dict[str, float | str]] = {}
 
@@ -110,8 +101,6 @@ class _SessionStore:
 
     def mint(self, token: str, session_id: str) -> None:
         self._entries[token] = {"session_id": session_id, "created_at": time.time()}
-        # Oldest out first. dicts preserve insertion order, and a re-minted token
-        # is re-inserted, so this is genuinely least-recently-created.
         while len(self._entries) > self._max():
             self._entries.pop(next(iter(self._entries)))
 
@@ -132,11 +121,6 @@ class _SessionStore:
 
 
 _SESSIONS = _SessionStore()
-
-# The health probe's last verdict, and when it was taken. /health is anonymous
-# and exempt from the limiter by design (the tunnel and the uptime monitor need a
-# pulse), so without this every caller — and every 30-second poll from every open
-# browser tab — bought an embedding on the lab GPU.
 _HEALTH_TTL_S = 60.0
 _health_cache: dict[str, object] = {"at": None, "result": None, "error": None}
 
@@ -162,7 +146,6 @@ def _allowed_origins() -> list[str]:
 
 
 app = FastAPI(title="second-brain web API")
-
 _origins = _allowed_origins()
 if _origins:
     app.add_middleware(
@@ -175,7 +158,6 @@ if _origins:
 
 
 def _safe_compare(a: str, b: str) -> bool:
-    """Constant-time compare that tolerates non-ASCII tokens without 500s."""
     try:
         return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
     except Exception:
@@ -201,15 +183,7 @@ def _auth_from_header(header: str | None) -> AuthContext:
     raise HTTPException(status_code=401, detail="unauthorized")
 
 
-# Paths an unauthenticated caller may reach even in locked-down mode: the
-# tunnel and the uptime monitor need a pulse, and OPTIONS is CORS preflight.
 _ANON_EXEMPT_PATHS = {"/health"}
-
-# Origin-side rate limit. This process is single-instance, so an in-memory
-# sliding window here is globally enforceable — unlike the Next proxy's
-# per-instance advisory counter. Keyed on CF-Connecting-IP because public
-# traffic only reaches this port through the Cloudflare tunnel; the header
-# is spoofable only from inside the tailnet, which is our own machines.
 _RATE_WINDOW_SECONDS = 60.0
 _rate_hits: dict[str, deque[float]] = defaultdict(deque)
 
@@ -220,13 +194,8 @@ def _rate_limited(request: Request) -> bool:
         limit = int(limit_raw)
     except ValueError:
         limit = 20
-    if limit <= 0:  # 0 disables the limiter (tests, local dev)
+    if limit <= 0:
         return False
-    # The Next proxy reaches us from a handful of Vercel egress addresses;
-    # keying on those would pool every visitor into one bucket. The proxy
-    # declares the real visitor in X-Visitor-IP, and only the service token
-    # earns trust in that declaration — an anonymous caller choosing its own
-    # key would be choosing an empty bucket.
     ip = None
     auth = getattr(request.state, "auth", None)
     if auth is not None and auth.kind == "service_read":
@@ -241,11 +210,6 @@ def _rate_limited(request: Request) -> bool:
     if len(hits) >= limit:
         return True
     hits.append(now)
-    # Bound the table. The previous sweep deleted entries whose deque was empty,
-    # which inside a window is none of them — every key that had just been used
-    # held at least one timestamp — so a scan across source addresses grew the
-    # table without limit. Drop any key whose newest hit has fallen out of the
-    # window instead: those cannot affect a decision again.
     if len(_rate_hits) > 10_000:
         for key in [k for k, v in _rate_hits.items() if not v or now - v[-1] > _RATE_WINDOW_SECONDS]:
             del _rate_hits[key]
@@ -258,7 +222,6 @@ async def bearer_auth_context(request: Request, call_next):
         request.state.auth = _auth_from_header(request.headers.get("authorization"))
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-    # Auth first, then the limiter: the rate key depends on who is asking.
     if (
         request.method != "OPTIONS"
         and request.url.path not in _ANON_EXEMPT_PATHS
@@ -269,13 +232,6 @@ async def bearer_auth_context(request: Request, call_next):
             content={"detail": "rate limited"},
             headers={"retry-after": "60"},
         )
-    # SB_WEB_REQUIRE_AUTH: refuse anonymous callers outright. The public
-    # deployment exposes this port through a Cloudflare tunnel, and without
-    # this gate anyone with curl could read the public corpora — and burn
-    # GPU time — while skipping the site's Turnstile and rate limits. The
-    # Next proxy authenticates with SB_WEB_READ_TOKEN, so real visitors are
-    # never anonymous by the time they reach here. Blocking POST /session
-    # for anons is deliberate: in this mode sessions are minted by nobody.
     if (
         _enabled("SB_WEB_REQUIRE_AUTH")
         and request.state.auth.kind == "anonymous"
@@ -329,14 +285,6 @@ def create_session() -> dict:
 
 @app.get("/health")
 def health() -> dict:
-    """Liveness, with the model probe cached for a minute.
-
-    The store count is cheap and runs every time; the embedding call is not, and
-    this endpoint is anonymous and exempt from the rate limiter, so a burst — or
-    one browser tab polling every 30 seconds — used to mean a burst of GPU work.
-    The cached verdict includes failures, so an outage is still reported, just not
-    re-measured on every request.
-    """
     collection = _env("SB_WEB_PUBLIC_COLLECTION", "second_brain_public")
     now = time.monotonic()
     at = _health_cache["at"]
@@ -348,11 +296,12 @@ def health() -> dict:
         except Exception as exc:
             _health_cache.update({"at": now, "result": False, "error": str(exc)})
     if not _health_cache["result"]:
-        raise HTTPException(status_code=503, detail=f"unavailable: {_health_cache['error']}")
+        # Do not leak internal exception text to anonymous callers.
+        raise HTTPException(status_code=503, detail="unavailable")
     try:
         chunks = Store(collection=collection).count()
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"unavailable: {exc}") from exc
+    except Exception:
+        raise HTTPException(status_code=503, detail="unavailable") from None
     return {"ok": True, "collection": collection, "chunks": chunks}
 
 
@@ -402,19 +351,7 @@ def _context_for_stream(question: str, k: int | None, collection: str) -> dict:
     for i, hit in enumerate(hits, start=1):
         meta = hit["metadata"]
         context_parts.append(f"[{i}] (from {meta.get('name', meta.get('source'))})\n{hit['document']}")
-        sources.append(
-            {
-                "n": i,
-                "source": meta.get("source", "?"),
-                "distance": hit["distance"],
-                "retrieval": hit.get("retrieval", "vector"),
-                # The chunk text rides along so the client's citation panel
-                # can show what [n] actually cites. Without it the stream's
-                # sources overwrite the recall-populated ones and the panel
-                # degrades to "source text unavailable".
-                "text": hit["document"],
-            }
-        )
+        sources.append({"n": i, "source": meta.get("source", "?"), "distance": hit["distance"], "retrieval": hit.get("retrieval", "vector"), "text": hit["document"]})
     return {"empty": False, "context": "\n\n".join(context_parts), "sources": sources}
 
 
@@ -431,58 +368,29 @@ def _sse(data: object, *, event: str | None = None) -> str:
 @app.post("/ask/stream")
 def ask_stream(req: AskRequest, auth: AuthContext = Depends(auth_context)) -> StreamingResponse:
     collection = _collection_for(req.corpus, auth, write=False)
-
     def events():
         evidence = _context_for_stream(req.question, req.k, collection)
         sources = evidence["sources"]
         yield _sse(sources, event="sources")
         if evidence["empty"]:
-            answer_text = "Nothing ingested yet - run `sb ingest <path>` first."
-            yield _sse(answer_text, event="token")
-            yield _sse(
-                {"invalid_citations": [], "grounding": grounding("", 0)},
-                event="done",
-            )
+            yield _sse("Nothing ingested yet - run `sb ingest <path>` first.", event="token")
+            yield _sse({"invalid_citations": [], "grounding": grounding("", 0)}, event="done")
             return
         parts: list[str] = []
         for delta in answer_stream(req.question, evidence["context"]):
             parts.append(delta)
             yield _sse(delta, event="token")
         answer_text = "".join(parts)
-        # The streaming path is what the web UI reaches for interactive answers,
-        # so it needs the same grounding signal as POST /ask. `invalid_citations`
-        # alone is structurally blind to an answer that cites nothing at all.
-        yield _sse(
-            {
-                "invalid_citations": invalid_citations(answer_text, len(sources)),
-                "grounding": grounding(answer_text, len(sources)),
-            },
-            event="done",
-        )
-
+        yield _sse({"invalid_citations": invalid_citations(answer_text, len(sources)), "grounding": grounding(answer_text, len(sources))}, event="done")
     return StreamingResponse(events(), media_type="text/event-stream")
 
 
 @app.post("/ingest")
 def ingest(req: TextIngestRequest, auth: AuthContext = Depends(auth_context)) -> dict:
-    """Ingest posted text under the source the caller names.
-
-    This used to write the body into a TemporaryDirectory and ingest that file,
-    which made the stored source a `/var/folders/...` path unique to one
-    request. Nothing could match it again: the same document posted twice added
-    a second copy every time, and the citation a reader clicked pointed at a
-    file that was deleted when the request ended. `sb gc` then compounded it,
-    because those paths really are missing and the sweep reads them as deleted.
-    """
     collection = _collection_for(req.corpus, auth, write=True)
     chunks = ingest_text(req.text, source=req.source, doc_type="web", collection=collection)
     total = Store(collection=collection).count()
-    return {
-        "files": 1 if chunks else 0,
-        "chunks": chunks,
-        "total": total,
-        "collection": collection,
-    }
+    return {"files": 1 if chunks else 0, "chunks": chunks, "total": total, "collection": collection}
 
 
 @app.post("/learn")
@@ -493,18 +401,11 @@ def learn(req: LearnRequest, auth: AuthContext = Depends(auth_context)) -> dict:
 
 
 @app.get("/tasks")
-def list_tasks(
-    status: str = Query(default="open", pattern="^(open|done|all)$"),
-    limit: int = Query(default=50, ge=1, le=MAX_PAGE),
-    offset: int = Query(default=0, ge=0),
-    auth: AuthContext = Depends(auth_context),
-) -> dict:
+def list_tasks(status: str = Query(default="open", pattern="^(open|done|all)$"), limit: int = Query(default=50, ge=1, le=MAX_PAGE), offset: int = Query(default=0, ge=0), auth: AuthContext = Depends(auth_context)) -> dict:
     _require_owner(auth)
     store = TaskStore()
     total = store.count(status)
     tasks = store.list(status=status, limit=limit, offset=offset)
-    # `total` is every task with this status; `count` is the old name for
-    # `showing`, the size of this page, and was read as the total.
     return {"total": total, "showing": len(tasks), "offset": offset, "count": len(tasks), "tasks": tasks}
 
 
@@ -526,7 +427,6 @@ def complete_task(task_id: int, auth: AuthContext = Depends(auth_context)) -> di
 
 def main() -> None:
     import uvicorn
-
     host = _env("SB_WEB_HOST", "127.0.0.1")
     port = int(_env("SB_WEB_PORT", "8850"))
     uvicorn.run("secondbrain.server:app", host=host, port=port, log_level="info")
