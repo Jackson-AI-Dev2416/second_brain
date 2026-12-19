@@ -8,6 +8,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -222,11 +223,6 @@ def _rate_limited(request: Request) -> bool:
         limit = 20
     if limit <= 0:  # 0 disables the limiter (tests, local dev)
         return False
-    # The Next proxy reaches us from a handful of Vercel egress addresses;
-    # keying on those would pool every visitor into one bucket. The proxy
-    # declares the real visitor in X-Visitor-IP, and only the service token
-    # earns trust in that declaration — an anonymous caller choosing its own
-    # key would be choosing an empty bucket.
     ip = None
     auth = getattr(request.state, "auth", None)
     if auth is not None and auth.kind == "service_read":
@@ -241,11 +237,6 @@ def _rate_limited(request: Request) -> bool:
     if len(hits) >= limit:
         return True
     hits.append(now)
-    # Bound the table. The previous sweep deleted entries whose deque was empty,
-    # which inside a window is none of them — every key that had just been used
-    # held at least one timestamp — so a scan across source addresses grew the
-    # table without limit. Drop any key whose newest hit has fallen out of the
-    # window instead: those cannot affect a decision again.
     if len(_rate_hits) > 10_000:
         for key in [k for k, v in _rate_hits.items() if not v or now - v[-1] > _RATE_WINDOW_SECONDS]:
             del _rate_hits[key]
@@ -258,7 +249,6 @@ async def bearer_auth_context(request: Request, call_next):
         request.state.auth = _auth_from_header(request.headers.get("authorization"))
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-    # Auth first, then the limiter: the rate key depends on who is asking.
     if (
         request.method != "OPTIONS"
         and request.url.path not in _ANON_EXEMPT_PATHS
@@ -269,13 +259,6 @@ async def bearer_auth_context(request: Request, call_next):
             content={"detail": "rate limited"},
             headers={"retry-after": "60"},
         )
-    # SB_WEB_REQUIRE_AUTH: refuse anonymous callers outright. The public
-    # deployment exposes this port through a Cloudflare tunnel, and without
-    # this gate anyone with curl could read the public corpora — and burn
-    # GPU time — while skipping the site's Turnstile and rate limits. The
-    # Next proxy authenticates with SB_WEB_READ_TOKEN, so real visitors are
-    # never anonymous by the time they reach here. Blocking POST /session
-    # for anons is deliberate: in this mode sessions are minted by nobody.
     if (
         _enabled("SB_WEB_REQUIRE_AUTH")
         and request.state.auth.kind == "anonymous"
@@ -329,14 +312,6 @@ def create_session() -> dict:
 
 @app.get("/health")
 def health() -> dict:
-    """Liveness, with the model probe cached for a minute.
-
-    The store count is cheap and runs every time; the embedding call is not, and
-    this endpoint is anonymous and exempt from the rate limiter, so a burst — or
-    one browser tab polling every 30 seconds — used to mean a burst of GPU work.
-    The cached verdict includes failures, so an outage is still reported, just not
-    re-measured on every request.
-    """
     collection = _env("SB_WEB_PUBLIC_COLLECTION", "second_brain_public")
     now = time.monotonic()
     at = _health_cache["at"]
@@ -408,10 +383,6 @@ def _context_for_stream(question: str, k: int | None, collection: str) -> dict:
                 "source": meta.get("source", "?"),
                 "distance": hit["distance"],
                 "retrieval": hit.get("retrieval", "vector"),
-                # The chunk text rides along so the client's citation panel
-                # can show what [n] actually cites. Without it the stream's
-                # sources overwrite the recall-populated ones and the panel
-                # degrades to "source text unavailable".
                 "text": hit["document"],
             }
         )
@@ -449,9 +420,6 @@ def ask_stream(req: AskRequest, auth: AuthContext = Depends(auth_context)) -> St
             parts.append(delta)
             yield _sse(delta, event="token")
         answer_text = "".join(parts)
-        # The streaming path is what the web UI reaches for interactive answers,
-        # so it needs the same grounding signal as POST /ask. `invalid_citations`
-        # alone is structurally blind to an answer that cites nothing at all.
         yield _sse(
             {
                 "invalid_citations": invalid_citations(answer_text, len(sources)),
@@ -465,15 +433,6 @@ def ask_stream(req: AskRequest, auth: AuthContext = Depends(auth_context)) -> St
 
 @app.post("/ingest")
 def ingest(req: TextIngestRequest, auth: AuthContext = Depends(auth_context)) -> dict:
-    """Ingest posted text under the source the caller names.
-
-    This used to write the body into a TemporaryDirectory and ingest that file,
-    which made the stored source a `/var/folders/...` path unique to one
-    request. Nothing could match it again: the same document posted twice added
-    a second copy every time, and the citation a reader clicked pointed at a
-    file that was deleted when the request ended. `sb gc` then compounded it,
-    because those paths really are missing and the sweep reads them as deleted.
-    """
     collection = _collection_for(req.corpus, auth, write=True)
     chunks = ingest_text(req.text, source=req.source, doc_type="web", collection=collection)
     total = Store(collection=collection).count()
@@ -489,7 +448,9 @@ def ingest(req: TextIngestRequest, auth: AuthContext = Depends(auth_context)) ->
 def learn(req: LearnRequest, auth: AuthContext = Depends(auth_context)) -> dict:
     collection = _collection_for(req.corpus, auth, write=True)
     result = learn_memory(req.text, source=req.source, collection=collection)
-    return {"memory_file": str(result["path"]), "chunks": result["chunks"], "collection": collection}
+    # Return only the filename, not the absolute path on the lab machine.
+    memory_name = Path(result["path"]).name
+    return {"memory_file": memory_name, "chunks": result["chunks"], "collection": collection}
 
 
 @app.get("/tasks")
@@ -503,8 +464,6 @@ def list_tasks(
     store = TaskStore()
     total = store.count(status)
     tasks = store.list(status=status, limit=limit, offset=offset)
-    # `total` is every task with this status; `count` is the old name for
-    # `showing`, the size of this page, and was read as the total.
     return {"total": total, "showing": len(tasks), "offset": offset, "count": len(tasks), "tasks": tasks}
 
 
