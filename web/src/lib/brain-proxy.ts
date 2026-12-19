@@ -36,8 +36,15 @@ function isRateLimited(ip: string, route: string): boolean {
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
   const recent = (recentRequests.get(key) ?? []).filter((time) => time > cutoff);
   const limit = route.startsWith("ask") ? ASK_RATE_LIMIT_MAX : RATE_LIMIT_MAX;
-  if (recent.length >= limit) {
+
+  if (recent.length === 0) {
+    // Drop empty keys so the Map does not accumulate dead IP:route entries forever.
+    recentRequests.delete(key);
+  } else {
     recentRequests.set(key, recent);
+  }
+
+  if (recent.length >= limit) {
     return true;
   }
   recent.push(now);
