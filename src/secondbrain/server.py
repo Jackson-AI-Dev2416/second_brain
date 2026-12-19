@@ -8,6 +8,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -174,6 +175,14 @@ if _origins:
     )
 
 
+def _safe_compare(a: str, b: str) -> bool:
+    """Constant-time compare that tolerates non-ASCII tokens without 500s."""
+    try:
+        return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    except Exception:
+        return False
+
+
 def _auth_from_header(header: str | None) -> AuthContext:
     if not header:
         return AuthContext("anonymous")
@@ -182,10 +191,10 @@ def _auth_from_header(header: str | None) -> AuthContext:
         raise HTTPException(status_code=401, detail="unauthorized")
     token = header[len(prefix) :]
     owner_token = _env("SB_WEB_OWNER_TOKEN")
-    if owner_token and secrets.compare_digest(token, owner_token):
+    if owner_token and _safe_compare(token, owner_token):
         return AuthContext("owner")
     read_token = _env("SB_WEB_READ_TOKEN")
-    if read_token and secrets.compare_digest(token, read_token):
+    if read_token and _safe_compare(token, read_token):
         return AuthContext("service_read")
     session_id = _SESSIONS.lookup(token)
     if session_id:
@@ -340,11 +349,12 @@ def health() -> dict:
         except Exception as exc:
             _health_cache.update({"at": now, "result": False, "error": str(exc)})
     if not _health_cache["result"]:
-        raise HTTPException(status_code=503, detail=f"unavailable: {_health_cache['error']}")
+        # Do not leak internal exception text to anonymous callers.
+        raise HTTPException(status_code=503, detail="unavailable")
     try:
         chunks = Store(collection=collection).count()
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"unavailable: {exc}") from exc
+    except Exception:
+        raise HTTPException(status_code=503, detail="unavailable") from None
     return {"ok": True, "collection": collection, "chunks": chunks}
 
 
@@ -357,16 +367,19 @@ def status(
     try:
         chunks: int | str = Store(collection=collection).count()
     except Exception as exc:
-        chunks = f"unavailable: {exc}"
-    return {
+        # Hide exception text from non-owners.
+        chunks = f"unavailable: {exc}" if auth.is_owner else "unavailable"
+    payload = {
         "corpus": corpus.value,
         "collection": collection,
         "store": cfg.store_backend,
-        "backend": cfg.base_url,
         "embed_model": cfg.embed_model,
         "chat_model": cfg.chat_model,
         "chunks": chunks,
     }
+    if auth.is_owner:
+        payload["backend"] = cfg.base_url
+    return payload
 
 
 @app.post("/ask")
@@ -479,7 +492,9 @@ def ingest(req: TextIngestRequest, auth: AuthContext = Depends(auth_context)) ->
 def learn(req: LearnRequest, auth: AuthContext = Depends(auth_context)) -> dict:
     collection = _collection_for(req.corpus, auth, write=True)
     result = learn_memory(req.text, source=req.source, collection=collection)
-    return {"memory_file": str(result["path"]), "chunks": result["chunks"], "collection": collection}
+    # Return only the filename, not the absolute path on the lab machine.
+    memory_name = Path(result["path"]).name
+    return {"memory_file": memory_name, "chunks": result["chunks"], "collection": collection}
 
 
 @app.get("/tasks")
@@ -492,31 +507,5 @@ def list_tasks(
     _require_owner(auth)
     store = TaskStore()
     total = store.count(status)
-    tasks = store.list(status=status, limit=limit, offset=offset)
-    # `total` is every task with this status; `count` is the old name for
-    # `showing`, the size of this page, and was read as the total.
-    return {"total": total, "showing": len(tasks), "offset": offset, "count": len(tasks), "tasks": tasks}
-
-
-@app.post("/tasks")
-def add_task(req: AddTaskRequest, auth: AuthContext = Depends(auth_context)) -> dict:
-    _require_owner(auth)
-    return TaskStore().add(req.title, req.notes)
-
-
-@app.post("/tasks/{task_id}/complete")
-def complete_task(task_id: int, auth: AuthContext = Depends(auth_context)) -> dict:
-    _require_owner(auth)
-    try:
-        task = TaskStore().complete(task_id)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="task not found") from exc
-    return {"task_id": task_id, "completed": True, "status": task["status"]}
-
-
-def main() -> None:
-    import uvicorn
-
-    host = _env("SB_WEB_HOST", "127.0.0.1")
-    port = int(_env("SB_WEB_PORT", "8850"))
-    uvicorn.run("secondbrain.server:app", host=host, port=port, log_level="info")
+    items = store.list(status=status, limit=limit, offset=offset)
+    return {"total": total, "items": items, "limit": limit, "offset": offset}
