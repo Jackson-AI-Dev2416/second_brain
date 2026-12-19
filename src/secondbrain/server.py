@@ -366,15 +366,17 @@ def status(
         chunks: int | str = Store(collection=collection).count()
     except Exception as exc:
         chunks = f"unavailable: {exc}"
-    return {
+    payload = {
         "corpus": corpus.value,
         "collection": collection,
         "store": cfg.store_backend,
-        "backend": cfg.base_url,
         "embed_model": cfg.embed_model,
         "chat_model": cfg.chat_model,
         "chunks": chunks,
     }
+    if auth.is_owner:
+        payload["backend"] = cfg.base_url
+    return payload
 
 
 @app.post("/ask")
