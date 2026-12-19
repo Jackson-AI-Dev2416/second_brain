@@ -10,7 +10,7 @@ const RATE_LIMIT_MAX = 36;
 // but it still stops a casual loop from a single warm instance.
 const ASK_RATE_LIMIT_MAX = 6;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const BACKEND_FETCH_TIMEOUT_MS = 30_000;
+const TURNSTILE_TIMEOUT_MS = 8_000;
 const MAX_TEXT_LENGTH = 4000;
 const MAX_INGEST_LENGTH = 100_000;
 const MAX_LEARN_LENGTH = 20_000;
@@ -72,10 +72,16 @@ async function verifyTurnstile(request: NextRequest): Promise<{ ok: true } | { o
   body.append("response", token);
   body.append("remoteip", clientIp(request));
 
-  const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-    method: "POST",
-    body,
-  });
+  let response: Response;
+  try {
+    response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      body,
+      signal: AbortSignal.timeout(TURNSTILE_TIMEOUT_MS),
+    });
+  } catch {
+    return { ok: false, status: 503, message: "Turnstile verification timed out." };
+  }
   const result = (await response.json().catch(() => null)) as { success?: boolean } | null;
   if (!result?.success) {
     return { ok: false, status: 403, message: "Turnstile verification failed." };
