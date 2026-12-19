@@ -28,6 +28,9 @@ jobs:
         # suppresses the count/duration summary entirely -- so the CI log ends
         # with a bare row of dots and nothing you can grep for a test count.
         run: uv run --frozen pytest
+      - name: pip-audit
+        # Advisory: surface known vulnerabilities without blocking the job.
+        run: uvx pip-audit || true
 
   lint:
     runs-on: ubuntu-latest
