@@ -174,6 +174,14 @@ if _origins:
     )
 
 
+def _safe_compare(a: str, b: str) -> bool:
+    """Constant-time compare that tolerates non-ASCII tokens without 500s."""
+    try:
+        return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    except Exception:
+        return False
+
+
 def _auth_from_header(header: str | None) -> AuthContext:
     if not header:
         return AuthContext("anonymous")
@@ -182,10 +190,10 @@ def _auth_from_header(header: str | None) -> AuthContext:
         raise HTTPException(status_code=401, detail="unauthorized")
     token = header[len(prefix) :]
     owner_token = _env("SB_WEB_OWNER_TOKEN")
-    if owner_token and secrets.compare_digest(token, owner_token):
+    if owner_token and _safe_compare(token, owner_token):
         return AuthContext("owner")
     read_token = _env("SB_WEB_READ_TOKEN")
-    if read_token and secrets.compare_digest(token, read_token):
+    if read_token and _safe_compare(token, read_token):
         return AuthContext("service_read")
     session_id = _SESSIONS.lookup(token)
     if session_id:
